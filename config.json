@@ -1,0 +1,16 @@
+{
+  "mode": "protect",
+  "exclude_image": [
+    "/usr/bin/systemd", 
+    "/usr/bin/dbus-daemon", 
+    "/usr/bin/sshd", 
+    "/usr/local/bin/crux"
+  ],
+  "rules": [
+    {
+      "name": "exec_from_tmp",
+      "path_prefix": ["/tmp/", "/dev/shm/"],
+      "action": "block"
+    }
+  ]
+}
