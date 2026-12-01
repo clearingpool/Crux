@@ -69,7 +69,6 @@ func main() {
 		"/etc/polkit-1/rules.d/49-crux.rules",
 	}
 
-	// Очистка map перед использованием
 	var key uint32
 	var val uint8
 	iter := lsmObjs.ProtectedPids.Iterate()
