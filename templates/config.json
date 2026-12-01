@@ -1,0 +1,27 @@
+{
+  "exclude_image": [
+    "/usr/bin/systemd", 
+    "/usr/bin/dbus-daemon", 
+    "/usr/bin/sshd", 
+    "/usr/local/bin/crux"
+  ],
+  "rules": [
+    {
+      "name": "ExecFromTmp",
+      "path_prefix": ["/tmp/", "/dev/shm/"],
+      "action": "kill"
+    },
+    {
+      "name": "WebServerPwned",
+      "parent_comm": ["php-fpm8.4"],
+      "target_comm": ["bash", "sh", "dash", "python", "python3"],
+      "action": "kill"
+    },
+    {
+      "name": "SuspiciousNetActivity",
+      "parent_comm": ["bash", "sh"],
+      "target_comm": ["curl", "wget"],
+      "action": "kill"
+    }
+  ]
+}

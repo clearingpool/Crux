@@ -17,9 +17,19 @@ import (
 )
 
 func main() {
+	if os.Geteuid() != 0 {
+		log.Fatalf("%s Root privilleges required.", Ftl)
+	}
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "--install":
+			RunInstall()
+			return
+		}
+	}
 	cfg, err := LoadConfig()
 	if err != nil {
-		log.Fatalf("Config error: %v", err)
+		log.Fatalf("%s Config error: %v", Ftl, err)
 	}
 
 	if err := rlimit.RemoveMemlock(); err != nil {
@@ -28,30 +38,79 @@ func main() {
 
 	objs := monitorObjects{}
 	if err := loadMonitorObjects(&objs, nil); err != nil {
-		log.Fatalf("bpf load error: %v", err)
+		log.Fatalf("%s bpf load error: %v", Ftl, err)
 	}
 	defer objs.Close()
 
-	tp, err := link.Tracepoint("syscalls", "sys_enter_execve", objs.TraceExecveEnter, nil)
+	tp, err := link.Tracepoint("sched", "sched_process_exec", objs.TraceExec, nil)
 	if err != nil {
-		log.Fatalf("Tracepoint error: %v", err)
+		log.Fatalf("%s Tracepoint error: %v", Ftl, err)
 	}
 	defer tp.Close()
 
 	lsmObjs := lsmObjects{}
 	if err := loadLsmObjects(&lsmObjs, nil); err != nil {
-		log.Fatalf("lsm load error: %v", err)
+		log.Fatalf("%s lsm load error: %v", Ftl, err)
 	}
 	defer lsmObjs.Close()
+	getInode := func(path string) (uint64, error) {
+		fi, err := os.Stat(path)
+		if err != nil {
+			return 0, err
+		}
+		st := fi.Sys().(*syscall.Stat_t)
+		return st.Ino, nil
+	}
+
+	protectedFiles := []string{
+		"/usr/local/bin/crux",
+		"/etc/crux/config.json",
+		"/etc/systemd/system/crux.service",
+		"/etc/polkit-1/rules.d/49-crux.rules",
+	}
+
+	// Очистка map перед использованием
+	var key uint32
+	var val uint8
+	iter := lsmObjs.ProtectedPids.Iterate()
+	for iter.Next(&key, &val) {
+		lsmObjs.ProtectedPids.Delete(key)
+	}
+
+	for _, file := range protectedFiles {
+		ino, err := getInode(file)
+		if err != nil {
+			log.Printf("%s Protect error %s: %v", Ftl, file, err)
+			continue
+		}
+		err = lsmObjs.ProtectedInodes.Put(ino, uint8(1))
+		if err != nil {
+			log.Fatalf("%s Inode protect error: %v", Ftl, err)
+		}
+		fmt.Printf("%s Protected file: %s (inode %d)\n", Evnt, file, ino)
+	}
+	lsmFileOpen, err := link.AttachLSM(link.LSMOptions{Program: lsmObjs.FileOpenHook})
+	if err != nil {
+		log.Fatalf("%s lsm file_open error: %v", Ftl, err)
+	}
+	defer lsmFileOpen.Close()
 
 	myPid := uint32(os.Getpid())
-	lsmObjs.ProtectedPids.Put(myPid, uint8(1))
+	if err := lsmObjs.ProtectedPids.Put(myPid, uint8(1)); err != nil {
+		log.Fatalf("%s failed to protect own PID %d: %v", Ftl, myPid, err)
+	}
 
 	lsmPtrace, err := link.AttachLSM(link.LSMOptions{Program: lsmObjs.PtraceAccessHook})
 	if err != nil {
 		log.Fatalf("lsm ptrace error: %v", err)
 	}
 	defer lsmPtrace.Close()
+
+	lsmKill, err := link.AttachLSM(link.LSMOptions{Program: lsmObjs.TaskKillHook})
+	if err != nil {
+		log.Fatalf("%s lsm kill error: %v", Ftl, err)
+	}
+	defer lsmKill.Close()
 
 	rd, err := ringbuf.NewReader(objs.Events)
 	if err != nil {
@@ -61,12 +120,14 @@ func main() {
 
 	go func() {
 		sig := make(chan os.Signal, 1)
-		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+		signal.Notify(sig, syscall.SIGTERM)
+
 		<-sig
+		fmt.Printf("\n %s Collected off signal; Exiting... \n", Evnt)
 		rd.Close()
 	}()
 
-	fmt.Printf("[EVENT] Crux started. Mode: %s. Protected PID: %d\n", cfg.Mode, myPid)
+	fmt.Printf("%s Crux EDR started. Protected PID: %d\n", Evnt, myPid)
 
 	for {
 		record, err := rd.Read()
@@ -75,17 +136,21 @@ func main() {
 		}
 
 		var e struct {
-			Pid       uint32
-			Ppid      uint32
-			Uid       uint32
-			Filename  [128]byte
-			Timestamp uint64
+			Pid        uint32
+			Ppid       uint32
+			Uid        uint32
+			Comm       [16]byte
+			ParentComm [16]byte
+			Filename   [128]byte
+			Timestamp  uint64
 		}
 
 		if err := binary.Read(bytes.NewReader(record.RawSample), binary.LittleEndian, &e); err != nil {
 			continue
 		}
 
+		comm := cstr(e.Comm[:])
+		parentComm := cstr(e.ParentComm[:])
 		rawImage := cstr(e.Filename[:])
 
 		image := rawImage
@@ -95,7 +160,6 @@ func main() {
 				image = filepath.Clean(filepath.Join(cwd, rawImage))
 			}
 		}
-
 		skip := false
 		for _, ex := range cfg.ExcludeImage {
 			if image == ex {
@@ -108,16 +172,20 @@ func main() {
 		}
 
 		cmdline := getCmdline(e.Pid)
-		parentImage := getParentImage(e.Ppid)
 
 		for _, rule := range cfg.Rules {
-			if matchRule(rule, image, parentImage, cmdline) {
-				fmt.Printf("[ALERT] Name: %s; Image: %s; Parent: %s;", rule.Name, image, parentImage)
+			if matchRule(rule, image, comm, parentComm, cmdline) {
+				fmt.Print(Lrt)
+				if rule.Action == "kill" {
 
-				if rule.Action == "block" && cfg.Mode == "protect" {
-					fmt.Printf(" (Blocking PID %d via crux)\n", e.Pid)
-					syscall.Kill(int(e.Pid), syscall.SIGKILL)
+					if err = syscall.Kill(int(e.Pid), syscall.SIGKILL); err != nil {
+						fmt.Printf(" Kill %d failed %v", e.Pid, err)
+					} else {
+						fmt.Printf(" Kill PID %d", e.Pid)
+					}
 				}
+				fmt.Printf(" Name: %s; Image: %s; Parent: %s; Cmdline: %s\n", rule.Name, image, parentComm, cmdline)
+
 				break
 			}
 		}
@@ -132,15 +200,10 @@ func getCmdline(pid uint32) string {
 	return strings.TrimSpace(strings.ReplaceAll(string(data), "\x00", " "))
 }
 
-func getParentImage(ppid uint32) string {
-	exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", ppid))
-	if err != nil {
-		return "unknown"
+func matchRule(r Rule, image, comm, parent, cmdline string) bool {
+	if len(r.ParentComm) == 0 && len(r.PathPrefix) == 0 && len(r.CmdlineContains) == 0 && len(r.TargetComm) == 0 {
+		return false
 	}
-	return exe
-}
-
-func matchRule(r Rule, image, parent, cmdline string) bool {
 	if len(r.PathPrefix) > 0 {
 		ok := false
 		for _, p := range r.PathPrefix {
@@ -153,10 +216,23 @@ func matchRule(r Rule, image, parent, cmdline string) bool {
 			return false
 		}
 	}
-	if len(r.ParentImage) > 0 {
+
+	if len(r.ParentComm) > 0 {
 		ok := false
-		for _, p := range r.ParentImage {
+		for _, p := range r.ParentComm {
 			if strings.HasSuffix(parent, p) {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return false
+		}
+	}
+	if len(r.TargetComm) > 0 {
+		ok := false
+		for _, tc := range r.TargetComm {
+			if comm == tc {
 				ok = true
 				break
 			}

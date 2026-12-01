@@ -8,31 +8,24 @@ import (
 )
 
 type Config struct {
-	Mode         string   `json:"mode"`
 	ExcludeImage []string `json:"exclude_image"`
 	Rules        []Rule   `json:"rules"`
 }
 type Rule struct {
 	Name            string   `json:"name"`
 	PathPrefix      []string `json:"path_prefix,omitempty"`
-	ParentImage     []string `json:"parent_image,omitempty"`
+	ParentComm      []string `json:"parent_comm,omitempty"`
+	TargetComm      []string `json:"target_comm,omitempty"`
 	CmdlineContains []string `json:"cmdline_contains,omitempty"`
 	Action          string   `json:"action"`
 }
 
 func LoadConfig() (*Config, error) {
-	paths := []string{"/etc/crux/config.json", "config.json"}
+	path := "/etc/crux/config.json"
 
 	var data []byte
 	var err error
-
-	for _, p := range paths {
-		data, err = os.ReadFile(p)
-		if err == nil {
-			break
-		}
-	}
-
+	data, err = os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("config.json not found: %v", err)
 	}
@@ -42,6 +35,11 @@ func LoadConfig() (*Config, error) {
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&cfg); err != nil {
 		return nil, fmt.Errorf("json parse error: %v", err)
+	}
+	for i, r := range cfg.Rules {
+		if r.Action != "kill" && r.Action != "log" {
+			return nil, fmt.Errorf("rule %d (%s): invalid action %q (must be 'kill' or 'log')", i, r.Name, r.Action)
+		}
 	}
 
 	return &cfg, nil

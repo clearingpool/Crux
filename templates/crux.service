@@ -1,0 +1,24 @@
+[Unit]
+Description=Crux EDR agent
+Documentation=https://github.com
+After=network.target
+Before=shutdown.target
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/crux
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=10
+KillMode=mixed
+KillSignal=SIGTERM
+StandardOutput=journal
+StandardError=journal
+User=root
+NoNewPrivileges=false
+ProtectSystem=false
+
+[Install]
+WantedBy=multi-user.target
